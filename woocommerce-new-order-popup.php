@@ -26,6 +26,50 @@ if (in_array('woocommerce/woocommerce.php', apply_filters('active_plugins', get_
     }
     add_action('admin_enqueue_scripts', 'wc_new_order_popup_enqueue_scripts');
 
+    /**
+     * Pass a per-user nonce separately from the localized params object.
+     *
+     * Inline "before" data and wp_localize_script can print in either order.
+     * A dedicated global is not overwritten by the localized object.
+     */
+    function wc_new_order_popup_localize_nonce() {
+        $encoded = wp_json_encode( wp_create_nonce( 'wc_new_order_popup_check_orders' ) );
+        if ( ! is_string( $encoded ) ) {
+            return;
+        }
+        wp_add_inline_script( 'wc-new-order-popup-js', 'window.wc_new_order_popup_nonce=' . $encoded . ';', 'before' );
+    }
+    add_action( 'admin_enqueue_scripts', 'wc_new_order_popup_localize_nonce', 20 );
+
+    /**
+     * Bust cached admin assets when the files change.
+     *
+     * The enqueue call uses a fixed 1.0 query argument, so browsers keep the
+     * previous script until that argument changes.
+     *
+     * @param string $src    Asset URL.
+     * @param string $handle Asset handle.
+     * @return string
+     */
+    function wc_new_order_popup_asset_version( $src, $handle ) {
+        if ( ! is_string( $src ) ) {
+            return $src;
+        }
+        if ( 'wc-new-order-popup-js' !== $handle && 'wc-new-order-popup-css' !== $handle ) {
+            return $src;
+        }
+
+        $relative = ( 'wc-new-order-popup-js' === $handle ) ? 'assets/js/script.js' : 'assets/css/style.css';
+        $path     = plugin_dir_path( __FILE__ ) . $relative;
+        if ( ! file_exists( $path ) ) {
+            return $src;
+        }
+
+        return add_query_arg( 'ver', (string) filemtime( $path ), remove_query_arg( 'ver', $src ) );
+    }
+    add_filter( 'script_loader_src', 'wc_new_order_popup_asset_version', 10, 2 );
+    add_filter( 'style_loader_src', 'wc_new_order_popup_asset_version', 10, 2 );
+
     // Add a settings page to the WordPress admin
     function wc_new_order_popup_settings_page() {
         add_menu_page(
@@ -110,51 +154,115 @@ if (in_array('woocommerce/woocommerce.php', apply_filters('active_plugins', get_
 
     // AJAX handler to check for new orders
     function wc_new_order_popup_check_orders() {
-        // Check if notifications are enabled
-        if (!get_option('wc_new_order_popup_enabled', 1)) {
-            wp_send_json_error('Notifications are disabled.');
+        check_ajax_referer( 'wc_new_order_popup_check_orders', 'nonce' );
+
+        // Options are stored as strings. The disabled value "0" is truthy in PHP.
+        $enabled = get_option( 'wc_new_order_popup_enabled', 1 );
+        if ( (int) $enabled !== 1 ) {
+            wp_send_json_error( __( 'Notifications are disabled.', 'wc-new-order-popup' ) );
         }
 
-        // Check user capabilities
-        $allowed_roles = get_option('wc_new_order_popup_roles', array('administrator', 'shop_manager'));
-        $user = wp_get_current_user();
-        $has_access = false;
+        if ( ! current_user_can( 'edit_shop_orders' ) && ! current_user_can( 'manage_woocommerce' ) && ! current_user_can( 'manage_options' ) ) {
+            wp_send_json_error( __( 'You are not allowed to view orders.', 'wc-new-order-popup' ) );
+        }
 
-        foreach ($allowed_roles as $role) {
-            if (in_array($role, $user->roles)) {
-                $has_access = true;
-                break;
+        $allowed_roles = get_option( 'wc_new_order_popup_roles', array( 'administrator', 'shop_manager' ) );
+        if ( ! is_array( $allowed_roles ) ) {
+            $allowed_roles = array( 'administrator', 'shop_manager' );
+        }
+
+        $user       = wp_get_current_user();
+        $user_roles = ( $user instanceof WP_User && is_array( $user->roles ) ) ? $user->roles : array();
+        $allowed    = array();
+        foreach ( $allowed_roles as $role ) {
+            if ( ! is_scalar( $role ) ) {
+                continue;
+            }
+            $role_key = sanitize_key( (string) $role );
+            if ( '' !== $role_key ) {
+                $allowed[] = $role_key;
             }
         }
 
-        if (!$has_access) {
-            wp_send_json_error('Unauthorized');
+        if ( ! array_intersect( $allowed, $user_roles ) ) {
+            wp_send_json_error( __( 'You are not allowed to view orders.', 'wc-new-order-popup' ) );
         }
 
-        // Fetch new orders
-        $last_checked = get_option('wc_new_order_popup_last_checked', 0);
-        $args = array(
-            'limit' => -1,
-            'status' => array('processing', 'on-hold'),
-            'date_created' => '>' . $last_checked,
+        $user_id = get_current_user_id();
+        if ( $user_id <= 0 || ! function_exists( 'wc_get_orders' ) ) {
+            wp_send_json_error( __( 'WooCommerce is unavailable.', 'wc-new-order-popup' ) );
+        }
+
+        $statuses = apply_filters(
+            'wc_new_order_popup_order_statuses',
+            array( 'processing', 'on-hold', 'completed' )
         );
+        if ( ! is_array( $statuses ) ) {
+            $statuses = array( 'processing', 'on-hold', 'completed' );
+        }
+        $clean_statuses = array();
+        foreach ( $statuses as $status ) {
+            if ( ! is_scalar( $status ) ) {
+                continue;
+            }
+            $status = sanitize_key( (string) $status );
+            if ( '' !== $status ) {
+                $clean_statuses[] = $status;
+            }
+        }
+        if ( empty( $clean_statuses ) ) {
+            $clean_statuses = array( 'processing', 'on-hold', 'completed' );
+        }
 
-        $orders = wc_get_orders($args);
+        $stored_check = (int) get_user_meta( $user_id, 'wc_new_order_popup_last_checked', true );
+        // The first poll must not walk every historical order (the old default was ">0").
+        $last_checked = $stored_check > 0 ? $stored_check : ( time() - ( 15 * MINUTE_IN_SECONDS ) );
+
+        $orders = wc_get_orders(
+            array(
+                'limit'        => 100,
+                'status'       => $clean_statuses,
+                'date_created' => '>' . $last_checked,
+                'orderby'      => 'date',
+                'order'        => 'DESC',
+                'return'       => 'objects',
+                'type'         => 'shop_order',
+            )
+        );
+        if ( ! is_array( $orders ) ) {
+            $orders = array();
+        }
+
         $new_orders = array();
+        foreach ( $orders as $order ) {
+            if ( ! $order instanceof WC_Order ) {
+                continue;
+            }
 
-        foreach ($orders as $order) {
+            $created = $order->get_date_created();
+            $date    = '';
+            if ( $created instanceof DateTime ) {
+                $date = function_exists( 'wc_format_datetime' ) ? wc_format_datetime( $created ) : $created->format( 'Y-m-d H:i:s' );
+            }
+
+            if ( method_exists( $order, 'get_formatted_order_total' ) ) {
+                $total = html_entity_decode( wp_strip_all_tags( $order->get_formatted_order_total() ), ENT_QUOTES, 'UTF-8' );
+            } else {
+                $total = (string) $order->get_total();
+            }
+
             $new_orders[] = array(
-                'id' => $order->get_id(),
-                'total' => $order->get_total(),
-                'date' => $order->get_date_created()->date('Y-m-d H:i:s'),
+                'id'    => (int) $order->get_id(),
+                'total' => $total,
+                'date'  => $date,
             );
         }
 
-        if (!empty($new_orders)) {
-            update_option('wc_new_order_popup_last_checked', time());
-        }
+        // Advance only after a successful query. Hidden tabs do not call this endpoint,
+        // so orders that arrive while wp-admin is in the background are still reported.
+        update_user_meta( $user_id, 'wc_new_order_popup_last_checked', time() );
 
-        wp_send_json_success($new_orders);
+        wp_send_json_success( $new_orders );
     }
     add_action('wp_ajax_wc_new_order_popup_check_orders', 'wc_new_order_popup_check_orders');
 
