@@ -40,69 +40,251 @@ if (in_array('woocommerce/woocommerce.php', apply_filters('active_plugins', get_
     }
     add_action('admin_menu', 'wc_new_order_popup_settings_page');
 
-    // HTML for the settings page
-    function wc_new_order_popup_settings_page_html() {
-        // Check user capabilities
-        if (!current_user_can('manage_options')) {
+    /**
+     * Whether a role is allowed to receive order alerts.
+     *
+     * Order id, total, and date are shown in the popup, so only roles that can
+     * already manage orders may be selected.
+     *
+     * @param string $role_slug Role slug.
+     * @return bool
+     */
+    function wc_new_order_popup_role_can_view_orders( $role_slug ) {
+        $role = get_role( $role_slug );
+        if ( ! $role ) {
+            return false;
+        }
+
+        return $role->has_cap( 'edit_shop_orders' ) || $role->has_cap( 'manage_woocommerce' ) || $role->has_cap( 'manage_options' );
+    }
+
+    /**
+     * Keep only real roles that are allowed to view orders.
+     *
+     * @param mixed $roles Posted role list.
+     * @return string[]
+     */
+    function wc_new_order_popup_sanitize_roles( $roles ) {
+        $clean = array();
+        if ( ! is_array( $roles ) ) {
+            return $clean;
+        }
+
+        foreach ( $roles as $role_slug ) {
+            if ( ! is_scalar( $role_slug ) ) {
+                continue;
+            }
+            $role_slug = sanitize_key( (string) $role_slug );
+            if ( '' === $role_slug || isset( $clean[ $role_slug ] ) ) {
+                continue;
+            }
+            if ( ! wc_new_order_popup_role_can_view_orders( $role_slug ) ) {
+                continue;
+            }
+            $clean[ $role_slug ] = $role_slug;
+        }
+
+        return array_values( $clean );
+    }
+
+    /**
+     * Accept only an audio data URI. Anything else is rejected so the browser
+     * is not told to fetch an arbitrary URL.
+     *
+     * @param mixed $sound Posted sound value.
+     * @return string Empty when the value is blank or invalid.
+     */
+    function wc_new_order_popup_sanitize_sound( $sound ) {
+        if ( ! is_string( $sound ) ) {
+            return '';
+        }
+
+        $sound = trim( $sound );
+        if ( '' === $sound ) {
+            return '';
+        }
+
+        $sound = preg_replace( '/\s+/', '', $sound );
+        if ( ! is_string( $sound ) || strlen( $sound ) > 1500000 ) {
+            return '';
+        }
+
+        if ( ! preg_match( '#^data:audio/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*;base64,#i', $sound ) ) {
+            return '';
+        }
+
+        $comma = strpos( $sound, ',' );
+        if ( false === $comma ) {
+            return '';
+        }
+
+        $meta    = substr( $sound, 0, $comma );
+        $payload = substr( $sound, $comma + 1 );
+        if ( '' === $payload || ! preg_match( '#^[A-Za-z0-9+/]+={0,2}$#', $payload ) ) {
+            return '';
+        }
+
+        $decoded = base64_decode( $payload, true );
+        if ( false === $decoded || '' === $decoded ) {
+            return '';
+        }
+
+        return $meta . ',' . $payload;
+    }
+
+    /**
+     * Save settings on load-{page}, before admin output starts.
+     */
+    function wc_new_order_popup_handle_settings_post() {
+        if ( ! isset( $_POST['wc_new_order_popup_settings_nonce'] ) ) {
             return;
         }
 
-        // Save settings if form is submitted
-        if (isset($_POST['wc_new_order_popup_settings_nonce'])) {
-            if (!wp_verify_nonce($_POST['wc_new_order_popup_settings_nonce'], 'wc_new_order_popup_settings')) {
-                return;
-            }
-
-            // Save settings
-            update_option('wc_new_order_popup_enabled', isset($_POST['wc_new_order_popup_enabled']) ? 1 : 0);
-            update_option('wc_new_order_popup_roles', isset($_POST['wc_new_order_popup_roles']) ? $_POST['wc_new_order_popup_roles'] : array());
-            update_option('wc_new_order_popup_sound_base64', sanitize_text_field($_POST['wc_new_order_popup_sound_base64']));
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die(
+                esc_html__( 'You do not have permission to manage these settings.', 'wc-new-order-popup' ),
+                esc_html__( 'Forbidden', 'wc-new-order-popup' ),
+                array( 'response' => 403 )
+            );
         }
 
-        // Get saved settings
-        $enabled = get_option('wc_new_order_popup_enabled', 1);
-        $selected_roles = get_option('wc_new_order_popup_roles', array('administrator', 'shop_manager'));
-        $sound_base64 = get_option('wc_new_order_popup_sound_base64', '');
+        $nonce = wp_unslash( $_POST['wc_new_order_popup_settings_nonce'] );
+        if ( ! is_string( $nonce ) || ! wp_verify_nonce( $nonce, 'wc_new_order_popup_settings' ) ) {
+            wp_die(
+                esc_html__( 'The security check failed. Please go back and try again.', 'wc-new-order-popup' ),
+                esc_html__( 'Forbidden', 'wc-new-order-popup' ),
+                array(
+                    'response'  => 403,
+                    'back_link' => true,
+                )
+            );
+        }
 
-        // Get all user roles
-        global $wp_roles;
-        $roles = $wp_roles->get_names();
+        $notices = array();
 
+        update_option( 'wc_new_order_popup_enabled', isset( $_POST['wc_new_order_popup_enabled'] ) ? 1 : 0 );
+
+        $posted_roles = array();
+        if ( isset( $_POST['wc_new_order_popup_roles'] ) ) {
+            $raw_roles = wp_unslash( $_POST['wc_new_order_popup_roles'] );
+            if ( is_array( $raw_roles ) ) {
+                $posted_roles = $raw_roles;
+            }
+        }
+        update_option( 'wc_new_order_popup_roles', wc_new_order_popup_sanitize_roles( $posted_roles ) );
+
+        $posted_sound = '';
+        if ( isset( $_POST['wc_new_order_popup_sound_base64'] ) ) {
+            $raw_sound = wp_unslash( $_POST['wc_new_order_popup_sound_base64'] );
+            if ( is_string( $raw_sound ) ) {
+                $posted_sound = $raw_sound;
+            }
+        }
+
+        $sanitized_sound = wc_new_order_popup_sanitize_sound( $posted_sound );
+        if ( '' !== trim( $posted_sound ) && '' === $sanitized_sound ) {
+            $notices[] = array(
+                'type'    => 'error',
+                'message' => __( 'The custom sound was not saved. Paste a data:audio/...;base64,... URI no larger than 1 MB.', 'wc-new-order-popup' ),
+            );
+        } else {
+            update_option( 'wc_new_order_popup_sound_base64', $sanitized_sound );
+        }
+
+        $notices[] = array(
+            'type'    => 'updated',
+            'message' => __( 'Settings saved.', 'wc-new-order-popup' ),
+        );
+
+        set_transient( 'wc_new_order_popup_notices_' . get_current_user_id(), $notices, MINUTE_IN_SECONDS );
+        wp_safe_redirect( admin_url( 'admin.php?page=wc-new-order-popup' ) );
+        exit;
+    }
+    add_action( 'load-toplevel_page_wc-new-order-popup', 'wc_new_order_popup_handle_settings_post' );
+
+    // HTML for the settings page
+    function wc_new_order_popup_settings_page_html() {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die(
+                esc_html__( 'You do not have permission to manage these settings.', 'wc-new-order-popup' ),
+                esc_html__( 'Forbidden', 'wc-new-order-popup' ),
+                array( 'response' => 403 )
+            );
+        }
+
+        $enabled = (int) get_option( 'wc_new_order_popup_enabled', 1 );
+        $selected_roles = get_option( 'wc_new_order_popup_roles', array( 'administrator', 'shop_manager' ) );
+        if ( ! is_array( $selected_roles ) ) {
+            $selected_roles = array( 'administrator', 'shop_manager' );
+        }
+        $sound_base64 = get_option( 'wc_new_order_popup_sound_base64', '' );
+        if ( ! is_string( $sound_base64 ) ) {
+            $sound_base64 = '';
+        }
+
+        $role_objects = wp_roles()->roles;
+        if ( ! is_array( $role_objects ) ) {
+            $role_objects = array();
+        }
+
+        $notice_key = 'wc_new_order_popup_notices_' . get_current_user_id();
+        $notices    = get_transient( $notice_key );
+        if ( false !== $notices ) {
+            delete_transient( $notice_key );
+        }
         ?>
         <div class="wrap">
-            <h1>New Order Popup Settings</h1>
+            <h1><?php echo esc_html__( 'New Order Popup Settings', 'wc-new-order-popup' ); ?></h1>
+            <?php
+            if ( is_array( $notices ) ) {
+                foreach ( $notices as $notice ) {
+                    if ( ! is_array( $notice ) || empty( $notice['message'] ) || ! is_string( $notice['message'] ) ) {
+                        continue;
+                    }
+                    $type = ( isset( $notice['type'] ) && 'error' === $notice['type'] ) ? 'error' : 'updated';
+                    echo '<div class="notice notice-' . esc_attr( $type ) . ' is-dismissible"><p>' . esc_html( $notice['message'] ) . '</p></div>';
+                }
+            }
+            ?>
             <form method="post" action="">
-                <?php wp_nonce_field('wc_new_order_popup_settings', 'wc_new_order_popup_settings_nonce'); ?>
+                <?php wp_nonce_field( 'wc_new_order_popup_settings', 'wc_new_order_popup_settings_nonce' ); ?>
                 <table class="form-table">
                     <tr>
-                        <th scope="row">Enable Popup and Sound</th>
+                        <th scope="row"><?php echo esc_html__( 'Enable Popup and Sound', 'wc-new-order-popup' ); ?></th>
                         <td>
                             <label for="wc_new_order_popup_enabled">
-                                <input type="checkbox" name="wc_new_order_popup_enabled" id="wc_new_order_popup_enabled" value="1" <?php checked($enabled, 1); ?>>
-                                Enable notifications
+                                <input type="checkbox" name="wc_new_order_popup_enabled" id="wc_new_order_popup_enabled" value="1" <?php checked( $enabled, 1 ); ?>>
+                                <?php echo esc_html__( 'Enable notifications', 'wc-new-order-popup' ); ?>
                             </label>
                         </td>
                     </tr>
                     <tr>
-                        <th scope="row">User Roles</th>
+                        <th scope="row"><?php echo esc_html__( 'User Roles', 'wc-new-order-popup' ); ?></th>
                         <td>
-                            <?php foreach ($roles as $role_slug => $role_name) : ?>
+                            <?php foreach ( $role_objects as $role_slug => $role_data ) : ?>
+                                <?php
+                                if ( ! wc_new_order_popup_role_can_view_orders( $role_slug ) ) {
+                                    continue;
+                                }
+                                $role_name = ( isset( $role_data['name'] ) && is_string( $role_data['name'] ) ) ? translate_user_role( $role_data['name'] ) : $role_slug;
+                                ?>
                                 <label>
-                                    <input type="checkbox" name="wc_new_order_popup_roles[]" value="<?php echo esc_attr($role_slug); ?>" <?php checked(in_array($role_slug, $selected_roles)); ?>>
-                                    <?php echo esc_html($role_name); ?>
+                                    <input type="checkbox" name="wc_new_order_popup_roles[]" value="<?php echo esc_attr( $role_slug ); ?>" <?php checked( in_array( $role_slug, $selected_roles, true ) ); ?>>
+                                    <?php echo esc_html( $role_name ); ?>
                                 </label><br>
                             <?php endforeach; ?>
+                            <p class="description"><?php echo esc_html__( 'Only roles that can manage WooCommerce orders are listed. Selected roles can see the order number, total, and date in the popup.', 'wc-new-order-popup' ); ?></p>
                         </td>
                     </tr>
                     <tr>
-                        <th scope="row">Custom Sound (Base64)</th>
+                        <th scope="row"><?php echo esc_html__( 'Custom Sound (Base64)', 'wc-new-order-popup' ); ?></th>
                         <td>
-                            <textarea name="wc_new_order_popup_sound_base64" rows="5" cols="50"><?php echo esc_textarea($sound_base64); ?></textarea>
-                            <p class="description">Paste a base64-encoded sound (e.g., data:audio/mpeg;base64,...).</p>
+                            <textarea name="wc_new_order_popup_sound_base64" id="wc_new_order_popup_sound_base64" rows="5" cols="50" spellcheck="false"><?php echo esc_textarea( $sound_base64 ); ?></textarea>
+                            <p class="description"><?php echo esc_html__( 'Optional. Paste a data:audio/...;base64,... URI (up to about 1 MB). Other values are rejected and the previous sound is kept.', 'wc-new-order-popup' ); ?></p>
                         </td>
                     </tr>
                 </table>
-                <?php submit_button('Save Settings'); ?>
+                <?php submit_button( __( 'Save Settings', 'wc-new-order-popup' ) ); ?>
             </form>
         </div>
         <?php
