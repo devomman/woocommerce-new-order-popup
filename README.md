@@ -1,67 +1,82 @@
-
 # WooCommerce New Order Popup
-- WooCommerce New Order Popup by DevOmman
 
-**Contributors:** Muhammad Omman 
-**Tags:** woocommerce, order notification, popup, sound alert  
+Version 1.1.5. Full-screen order alert and Dashboard widget for the WordPress admin. While a selected user has wp-admin open, the plugin checks recent WooCommerce orders, plays a sound, and links each order to its edit screen.
+
+**Contributors:** Muhammad Omman  
 **Requires at least:** WordPress 5.0  
-**Tested up to:** WordPress 6.3  
 **Requires PHP:** 7.0  
-**Stable tag:** 1.0  
 **License:** GPLv2 or later  
 **License URI:** https://www.gnu.org/licenses/gpl-2.0.html  
+**Text Domain:** woocommerce-new-order-popup
 
-Displays a full-screen popup with sound for new WooCommerce orders. Supports role-based access and custom sound notifications.
+## Requirements
 
-## Description
+- WordPress 5.0 or newer
+- PHP 7.0 or newer
+- WooCommerce active on the site, including a network-activated WooCommerce on multisite
 
-The **WooCommerce New Order Popup** plugin enhances the WooCommerce admin experience by displaying a full-screen popup and playing a sound whenever a new order is received. It is designed to help store administrators and managers stay on top of new orders without constantly refreshing the orders page.
+Order lookups use `wc_get_orders()`. That reads High-Performance Order Storage (HPOS) tables when custom order tables are enabled, and `shop_order` posts when they are not. The plugin declares `custom_order_tables` compatibility on `before_woocommerce_init`.
 
-### Key Features:
-- **Full-Screen Popup**: Displays a popup with order details (Order ID, Total, and Date).
-- **Sound Notification**: Plays a sound for new orders (default or custom base64-encoded sound).
-- **Role-Based Access**: Admins can select which user roles receive notifications.
-- **Dynamic Settings**: Configure notifications, roles, and sound via the WordPress admin.
-- **HPOS Compatibility**: Fully compatible with WooCommerce's High-Performance Order Storage.
-- **Persistent Notifications**: Notifications persist even after a browser refresh until acknowledged.
-- **Automatic Redirection**: Redirects to the WooCommerce orders page when the user clicks "Accept Orders."
+## What it does
+
+- Shows a full-screen popup for recent orders the current user has not marked viewed.
+- Adds a **WooCommerce Order Notifications** widget on the WordPress Dashboard. The widget refreshes on the same interval as the popup.
+- Tracks viewed order IDs per user in `_wc_new_order_popup_viewed_orders` (and still reads the legacy `_viewed_orders` user meta).
+- Opens HPOS-aware order screens: `admin.php?page=wc-orders` when custom order tables are on, otherwise `edit.php?post_type=shop_order`. Each order link uses `get_edit_order_url()` when WooCommerce provides it.
+- Lets an administrator choose the order statuses, how many recent orders to check (1–50), and the refresh interval (5–60 seconds).
+- Plays a synthesized WAV alert when no custom sound is saved. A custom sound must be a `data:audio/...;base64,...` URI of at most 1.5 MB.
+
+Alerts run in the browser. Closing wp-admin stops the checks. This is not a phone push notification. Browsers block audio until the person clicks **Enable order sound** once in wp-admin.
 
 ## Installation
 
-1. Download the plugin ZIP file.
-2. Go to **WordPress Admin > Plugins > Add New > Upload Plugin**.
-3. Upload the ZIP file and click **Install Now**.
-4. Activate the plugin.
+1. Copy this directory to `wp-content/plugins/woocommerce-new-order-popup`, or upload a zip of the plugin from **Plugins → Add New → Upload Plugin**.
+2. Activate WooCommerce if it is not already active.
+3. Activate **WooCommerce New Order Popup**.
+4. Open **Order Popup** in the WordPress admin menu.
 
-## Configuration
+## Settings
 
-1. Go to **WordPress Admin > Order Popup**.
-2. Configure the following settings:
-   - **Enable Popup and Sound**: Toggle notifications on or off.
-   - **User Roles**: Select which roles should receive notifications.
-   - **Custom Sound (Base64)**: Enter a base64-encoded sound (optional).
-3. Click **Save Settings**.
+The settings page requires the `manage_options` capability. Saving the form uses a nonce, then redirects back to the page (post/redirect/get). Notices are stored in a short-lived per-user transient.
 
-## Frequently Asked Questions
+| Setting | What it does |
+| --- | --- |
+| Enable Popup and Sound | Turns the popup and alert sound on or off. |
+| Dashboard Widget | Shows or hides the Dashboard order widget. |
+| User Roles | Chooses which roles receive alerts. Only roles with `manage_woocommerce` or `edit_shop_orders` are listed, and saved roles are checked against that list. The default is Administrator and Shop manager. |
+| Order Statuses | Statuses used by both the popup and the Dashboard widget. The default is processing and on-hold. |
+| Recent Order Limit | How many recent matching orders are queried and shown (1–50). |
+| Refresh Interval | How often wp-admin polls and refreshes the widget, in seconds (5–60). |
+| Custom Sound (Base64) | Optional `data:audio/...;base64,...` clip up to 1.5 MB. An invalid value is rejected and the previously saved sound is kept. An empty value uses the built-in WAV. |
 
-### 1. How do I add a custom sound?
-You can paste a base64-encoded sound (e.g., `data:audio/mpeg;base64,...`) in the **Custom Sound (Base64)** field on the settings page.
+## Development
 
-### 2. Why is the sound not playing automatically?
-Modern browsers block autoplay for audio. The sound will play after the user interacts with the page (e.g., clicks anywhere).
+From this directory:
 
-### 3. Can I disable notifications for certain roles?
-Yes, you can select which roles receive notifications on the settings page.
+```bash
+find . -name '*.php' -print0 | xargs -0 -n1 php -l
+node --check assets/js/script.js
+```
 
-### 4. Is this plugin compatible with HPOS?
-Yes, the plugin is fully compatible with WooCommerce's High-Performance Order Storage (HPOS).
+Layout:
+
+```text
+woocommerce-new-order-popup.php   Settings, popup, dashboard widget, and order checks
+assets/js/script.js               Admin polling, popup, dashboard refresh, and alert sound
+assets/css/style.css              Popup and dashboard layout
+```
 
 ## Changelog
 
-### 1.0
-- Initial release.
+### 1.1.5
 
-## Upgrade Notice
+- Validate custom sounds as `data:audio/...;base64,...` (whitespace stripped, 1.5 MB limit, strict base64 decode) and keep the previous sound when the submitted value is invalid.
+- Limit role choices to roles that can manage WooCommerce orders, and validate saved roles against that list.
+- Save settings on `load-toplevel_page_wc-new-order-popup` and redirect, with transient admin notices.
+- Check the AJAX nonce before the enabled flag, compare that flag as an integer, and ignore orders whose created date is missing.
+- Render popup order text with safe DOM APIs, and cache-bust admin assets with the plugin version plus `filemtime`.
+- Register the HPOS compatibility declaration at file scope.
 
-### 1.0
-- Initial release of the WooCommerce New Order Popup plugin.
+### 1.1.4
+
+- Dashboard widget, per-user viewed order tracking, multisite WooCommerce detection, HPOS order links, configurable statuses, limit, and refresh interval, and a synthesized WAV default alert.
